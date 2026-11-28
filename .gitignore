@@ -1,0 +1,20 @@
+# Ambiente virtual e Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Artefatos gerados em execução (Parquet, Quarentena, Checkpoints e CSVs de teste)
+output/
+checkpoints/
+spark-warehouse/
+metastore_db/
+derby.log
+dados/vendas*.csv
+
+# Sistema operacional / IDE
+.DS_Store
+.vscode/

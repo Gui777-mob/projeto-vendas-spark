@@ -936,6 +936,276 @@ df_consistencia_categoria.show(truncate=False)
 df_historico.unpersist()
 
 # %% [markdown]
+# ### 4.1B Contraste de Watermark: `2 hours` vs. `10 minutes` (O que se Ganha e o que se Perde)
+#
+# Para responder objetivamente *"o que se ganha e o que se perde"* na escolha do *Watermark*, comparamos nossa configuração de produção (`2 hours`) contra um *Watermark* curto de **`10 minutes`** em modo `update` com micro-lotes menores (`maxOffsetsPerTrigger = 1000`, ~20 min de *event-time* por lote):
+# - **O que se ganha com `10 minutes`:** Menor retenção de estado na memória (*StateStore* expira janelas e chaves de deduplicação rapidamente).
+# - **O que se perde com `10 minutes`:** Como o atraso real dos eventos no tópico chega a ~45–53 minutos, eventos atrasados chegam depois que o *Watermark* já avançou e **são descartados**, causando subcontagem de vendas e perda de faturamento frente ao Batch (Parquet).
+
+# %%
+# ==============================================================================
+# ETAPA 4.1B: CONTRASTE EMPÍRICO DE WATERMARK (2 HOURS VS. 10 MINUTES)
+# ==============================================================================
+PATH_CHECKPOINT_WM10 = Path("./checkpoints/painel_wm_10min")
+if PATH_CHECKPOINT_WM10.exists():
+    shutil.rmtree(PATH_CHECKPOINT_WM10)
+
+df_stream_wm10_raw = (
+    spark.readStream
+    .format("kafka")
+    .option("kafka.bootstrap.servers", KAFKA_BOOTSTRAP)
+    .option("subscribe", KAFKA_TOPIC)
+    .option("startingOffsets", "earliest")
+    .option("maxOffsetsPerTrigger", 1_000)
+    .load()
+)
+
+df_stream_wm10_limpo = (
+    parsear_e_classificar_eventos(df_stream_wm10_raw)
+    .filter(F.col("motivo_rejeicao").isNull())
+    .drop("_corrupt_record", "motivo_rejeicao")
+    .withWatermark("ts_evento_ts", "10 minutes")
+    .dropDuplicates(["id_evento", "ts_evento_ts"])
+    .filter(F.col("status") == "pago")
+    .join(
+        F.broadcast(
+            df_catalogo.select(
+                "sku",
+                F.col("nome").alias("nome_produto"),
+                "categoria",
+            )
+        ),
+        on="sku",
+        how="inner",
+    )
+    .withColumn(
+        "valor_liquido",
+        F.round(
+            F.col("quantidade") * F.col("preco_unitario") * (F.lit(1.0) - F.col("desconto")),
+            2,
+        ).cast("decimal(14,2)"),
+    )
+)
+
+df_painel_wm10 = (
+    df_stream_wm10_limpo
+    .groupBy(F.window("ts_evento_ts", "1 hour"), F.col("categoria"), F.col("canal"))
+    .agg(
+        F.count("*").alias("qtd_vendas"),
+        F.sum("quantidade").alias("itens_vendidos"),
+        F.sum("valor_liquido").alias("faturamento"),
+    )
+)
+
+estado_wm10_acumulado = {}
+
+
+def acumular_lote_wm10(batch_df: DataFrame, _batch_id: int) -> None:
+    for row in batch_df.collect():
+        chave = (row["window"]["start"], row["window"]["end"], row["categoria"], row["canal"])
+        estado_wm10_acumulado[chave] = (
+            row["qtd_vendas"],
+            row["itens_vendidos"],
+            row["faturamento"],
+        )
+
+
+t0_wm10 = time.perf_counter()
+query_wm10 = (
+    df_painel_wm10
+    .writeStream
+    .foreachBatch(acumular_lote_wm10)
+    .outputMode("update")
+    .option("checkpointLocation", str(PATH_CHECKPOINT_WM10))
+    .trigger(availableNow=True)
+    .start()
+)
+query_wm10.awaitTermination()
+tempo_wm10 = time.perf_counter() - t0_wm10
+
+vendas_wm10 = sum(v[0] for v in estado_wm10_acumulado.values())
+itens_wm10 = sum(v[1] for v in estado_wm10_acumulado.values())
+fat_wm10 = sum((v[2] for v in estado_wm10_acumulado.values()), Decimal("0.00"))
+descartes_state_wm10 = sum(
+    op.get("numRowsDroppedByWatermark", 0)
+    for p in query_wm10.recentProgress
+    for op in p.get("stateOperators", [])
+)
+
+# Compara contra o total do Batch (Parquet) da Etapa 4.1 (referência sem perda)
+perda_vendas_wm10 = totais_batch["qtd_vendas_batch"] - vendas_wm10
+perda_itens_wm10 = totais_batch["itens_batch"] - itens_wm10
+perda_fat_wm10 = totais_batch["faturamento_batch"] - fat_wm10
+
+print(f"[WM 10 MIN] Concluído em {tempo_wm10:.2f}s | Micro-lotes: {len(query_wm10.recentProgress)} | Descartes diretos pelo Watermark: {descartes_state_wm10:,}")
+print("\n=== TABELA COMPARATIVA: IMPACTO DO WATERMARK (2 HOURS VS. 10 MINUTES) ===")
+spark.createDataFrame(
+    [
+        (
+            "Batch (Parquet - Referência)",
+            int(totais_batch["qtd_vendas_batch"]),
+            int(totais_batch["itens_batch"]),
+            float(totais_batch["faturamento_batch"]),
+            0,
+            0.0,
+        ),
+        (
+            "Streaming Watermark 2 hours",
+            int(totais_stream["qtd_vendas_stream"]),
+            int(totais_stream["itens_stream"]),
+            float(totais_stream["faturamento_stream"]),
+            int(diff_vendas),
+            float(diff_faturamento),
+        ),
+        (
+            "Streaming Watermark 10 minutes",
+            int(vendas_wm10),
+            int(itens_wm10),
+            float(fat_wm10),
+            int(perda_vendas_wm10),
+            float(perda_fat_wm10),
+        ),
+    ],
+    ["cenario", "vendas_pagas", "itens_vendidos", "faturamento_rs", "vendas_perdidas", "faturamento_perdido_rs"],
+).show(truncate=False)
+
+# %% [markdown]
+# ### 4.1C Prova Prática de Reinício com Checkpoint (Sem Perder nem Repetir Dados)
+#
+# Para comprovar que `checkpointLocation = ./checkpoints/painel_streaming` realmente permite **reiniciar o Structured Streaming sem reler mensagens antigas e sem duplicar nem perder dados**, executamos um experimento controlado:
+# 1. Registramos o total atual no painel (`vendas_antes`, `itens_antes`, `faturamento_antes`) e o último `endOffset` salvo pelo checkpoint.
+# 2. Publicamos **1.000 novos eventos válidos (`status = "pago"`)** no tópico `vendas` com `id_evento` inéditos e *timestamps* posteriores à última janela.
+# 3. Reiniciamos a query de streaming apontando para o **mesmo `checkpointLocation`** e verificamos:
+#    - `numInputRows` processados após o reinício é **exatamente 1.000** (não releu os 306 mil eventos anteriores);
+#    - o total final do painel é **exatamente** `antes + delta_1000_eventos`.
+
+# %%
+# ==============================================================================
+# ETAPA 4.1C: EXPERIMENTO DE REINÍCIO DO STREAMING COM O MESMO CHECKPOINT
+# ==============================================================================
+import json
+from confluent_kafka import Producer as KafkaProducer
+
+# 1. Estado do painel antes do reinício
+estado_antes = spark.sql("""
+    SELECT
+        SUM(qtd_vendas) AS vendas,
+        SUM(itens_vendidos) AS itens,
+        CAST(SUM(faturamento) AS DECIMAL(14,2)) AS faturamento
+    FROM painel_vendas_tempo_real
+""").collect()[0]
+
+ultimo_progresso_inicial = [p for p in query_painel.recentProgress if p.get("numInputRows", 0) > 0][-1]
+end_offset_antes = ultimo_progresso_inicial["sources"][0]["endOffset"]
+
+# 2. Publica exatamente 1.000 novos eventos válidos ('pago') com id_evento inéditos
+QTD_NOVOS_EVENTOS_CKPT = 1_000
+run_tag = int(time.time())
+produtor_ckpt = KafkaProducer({"bootstrap.servers": KAFKA_BOOTSTRAP, "linger.ms": 10})
+
+delta_itens_esperado = 0
+delta_fat_esperado = Decimal("0.00")
+base_ts_novos = time.strptime("2026-11-05T14:00:00", "%Y-%m-%dT%H:%M:%S")
+ts_epoch_base = int(time.mktime(base_ts_novos))
+
+for idx in range(QTD_NOVOS_EVENTOS_CKPT):
+    ev_id = f"E_CKPT_{run_tag}_{idx:04d}"
+    qtd_ev = (idx % 3) + 1
+    preco_ev = 289.90
+    desc_ev = 0.10 if (idx % 5 == 0) else 0.0
+    ts_str = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ts_epoch_base + idx))
+
+    payload = {
+        "id_evento": ev_id,
+        "id_pedido": f"P_CKPT_{run_tag}_{idx:04d}",
+        "sku": "SKU-001",
+        "quantidade": qtd_ev,
+        "preco_unitario": preco_ev,
+        "cliente_id": f"C{(idx % 50) + 1:04d}",
+        "canal": ["site", "app", "loja"][idx % 3],
+        "forma_pagamento": "pix",
+        "status": "pago",
+        "desconto": desc_ev,
+        "frete": 0.0,
+        "uf": "SP",
+        "ts_evento": ts_str,
+    }
+    produtor_ckpt.produce(KAFKA_TOPIC, key=ev_id, value=json.dumps(payload))
+    delta_itens_esperado += qtd_ev
+    delta_fat_esperado += Decimal(str(round(qtd_ev * preco_ev * (1.0 - desc_ev), 2)))
+
+produtor_ckpt.flush()
+print(f"[CHECKPOINT TEST] {QTD_NOVOS_EVENTOS_CKPT:,} novos eventos publicados no tópico '{KAFKA_TOPIC}'.")
+print(f"  Delta esperado -> +1,000 vendas | +{delta_itens_esperado:,} itens | +R$ {delta_fat_esperado:,.2f}")
+
+# 3. Reinicia o Structured Streaming apontando para o MESMO checkpointLocation
+df_stream_kafka_reinicio = (
+    spark.readStream
+    .format("kafka")
+    .option("kafka.bootstrap.servers", KAFKA_BOOTSTRAP)
+    .option("subscribe", KAFKA_TOPIC)
+    .option("startingOffsets", "earliest")
+    .option("maxOffsetsPerTrigger", 50_000)
+    .load()
+)
+
+df_stream_reinicio_limpo = transformar_vendas_pagas_enriquecidas(
+    parsear_e_classificar_eventos(df_stream_kafka_reinicio),
+    df_catalogo,
+    modo_streaming=True,
+)
+
+df_painel_reinicio = (
+    df_stream_reinicio_limpo
+    .groupBy(F.window("ts_evento_ts", "1 hour").alias("janela"), F.col("categoria"), F.col("canal"))
+    .agg(
+        F.count("*").alias("qtd_vendas"),
+        F.sum("quantidade").alias("itens_vendidos"),
+        F.sum("valor_liquido").alias("faturamento"),
+    )
+    .select(
+        F.col("janela.start").alias("inicio_janela"),
+        F.col("janela.end").alias("fim_janela"),
+        "categoria",
+        "canal",
+        "qtd_vendas",
+        "itens_vendidos",
+        "faturamento",
+    )
+)
+
+query_painel_reinicio = (
+    df_painel_reinicio
+    .writeStream
+    .queryName("painel_vendas_tempo_real")
+    .format("memory")
+    .outputMode("complete")
+    .option("checkpointLocation", str(PATH_CHECKPOINT_STREAM))
+    .trigger(availableNow=True)
+    .start()
+)
+query_painel_reinicio.awaitTermination()
+
+progresso_reinicio = [p for p in query_painel_reinicio.recentProgress if p.get("numInputRows", 0) > 0]
+linhas_lidas_reinicio = sum(p["numInputRows"] for p in progresso_reinicio)
+start_offset_reinicio = progresso_reinicio[0]["sources"][0]["startOffset"]
+
+estado_depois = spark.sql("""
+    SELECT
+        SUM(qtd_vendas) AS vendas,
+        SUM(itens_vendidos) AS itens,
+        CAST(SUM(faturamento) AS DECIMAL(14,2)) AS faturamento
+    FROM painel_vendas_tempo_real
+""").collect()[0]
+
+print("\n=== RESULTADO DO REINÍCIO COM CHECKPOINT ===")
+print(f"Mensagens lidas do Kafka após reinício : {linhas_lidas_reinicio:,} (esperado: {QTD_NOVOS_EVENTOS_CKPT:,})")
+print(f"Offset inicial pós-reinício == Offset final pré-reinício? {start_offset_reinicio == end_offset_antes}")
+print(f"Vendas antes : {estado_antes['vendas']:>10,} -> depois: {estado_depois['vendas']:>10,} (delta = +{estado_depois['vendas'] - estado_antes['vendas']:,})")
+print(f"Itens antes  : {estado_antes['itens']:>10,} -> depois: {estado_depois['itens']:>10,} (delta = +{estado_depois['itens'] - estado_antes['itens']:,})")
+print(f"Faturamento  : R$ {estado_antes['faturamento']:>12,.2f} -> R$ {estado_depois['faturamento']:>12,.2f} (delta = +R$ {estado_depois['faturamento'] - estado_antes['faturamento']:,.2f})")
+
+# %% [markdown]
 # ### 4.2 Benchmarks Estruturados de Desempenho
 #
 # Executamos **3 comparações experimentais rigorosas**, cada uma com **1 rodada de aquecimento (*warm-up*) descartada** seguida da **mediana de 5 execuções cronometradas** (`time.perf_counter()`) e inspeção do plano físico (`.explain()`):
@@ -1309,6 +1579,20 @@ registrar_teste(
     "5C. Consistência Batch vs. Streaming validada em 100% das categorias",
     max_diff_cat <= tolerancia_reais,
     f"maior diferença entre categorias = R$ {max_diff_cat:.2f}",
+)
+registrar_teste(
+    "5D. Reinício com Checkpoint processou apenas os 1.000 eventos novos sem reler nem duplicar",
+    (linhas_lidas_reinicio == QTD_NOVOS_EVENTOS_CKPT)
+    and (start_offset_reinicio == end_offset_antes)
+    and (estado_depois["vendas"] == estado_antes["vendas"] + QTD_NOVOS_EVENTOS_CKPT)
+    and (estado_depois["itens"] == estado_antes["itens"] + delta_itens_esperado)
+    and (abs(estado_depois["faturamento"] - (estado_antes["faturamento"] + delta_fat_esperado)) <= tolerancia_reais),
+    f"lidos={linhas_lidas_reinicio:,}, delta_vendas=+{estado_depois['vendas'] - estado_antes['vendas']:,}, delta_fat=+R$ {estado_depois['faturamento'] - estado_antes['faturamento']:,.2f}",
+)
+registrar_teste(
+    "5E. Contraste de Watermark comprova perda com 10 minutes vs. perda zero com 2 hours",
+    (diff_vendas == 0) and (perda_vendas_wm10 > 0) and (perda_fat_wm10 > 0),
+    f"WM 2h perda=0 | WM 10min perda={perda_vendas_wm10:,} vendas (R$ {perda_fat_wm10:,.2f})",
 )
 
 # 6. Verifica execução completa e validade dos Benchmarks
